@@ -9014,6 +9014,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 newMedia.photo.id = sentMedia.photo.id;
                 newMedia.photo.dc_id = sentMedia.photo.dc_id;
                 newMedia.photo.access_hash = sentMedia.photo.access_hash;
+                if (sentMedia.photo instanceof TLRPCMls.TL_mls_photoEncrypted) newMedia.photo = sentMedia.photo; // ice9: our sent picture is drawn as the document it went up as (#307)
             }
         } else if (sentMedia instanceof TLRPC.TL_messageMediaDocument && sentMedia.document != null && newMedia instanceof TLRPC.TL_messageMediaDocument && newMedia.document != null) {
             if (sentMedia.ttl_seconds == 0 && (newMsgObj.videoEditedInfo == null || newMsgObj.videoEditedInfo.mediaEntities == null && TextUtils.isEmpty(newMsgObj.videoEditedInfo.paintPath) && newMsgObj.videoEditedInfo.cropState == null)) {
