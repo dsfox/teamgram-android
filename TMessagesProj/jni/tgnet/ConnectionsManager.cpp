@@ -2102,6 +2102,11 @@ void ConnectionsManager::reseedFromAddress(bool restart) {
     scheduleTask([&, restart] {
         currentDatacenterId = 1;
         Handshake::cleanupServerKeys();
+        for (auto &entry : datacenters) { // ice9: stop the old server's datacenters, or they reconnect to it and hand its keys to the new one (#318)
+            if (LOGS_ENABLED) DEBUG_D("reseed: dc%u of the old server stops", entry.first);
+            entry.second->suspendConnections(true);
+            entry.second->clearAuthKey(HandshakeTypeAll);
+        }
         datacenters.clear();
         initDatacenters();
         saveConfig();

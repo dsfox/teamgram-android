@@ -652,7 +652,8 @@ void Handshake::processHandshakeResponse_resPQ(TLObject *message, int64_t messag
         sendRequestData(request, true);
     } else {
         if (LOGS_ENABLED) DEBUG_E("account%u dc%u handshake: invalid client nonce, type = %d", currentDatacenter->instanceNum, currentDatacenter->datacenterId, handshakeType);
-        beginHandshake(false);
+        sendAckRequest(messageId); // ice9: an answer to an earlier req_pq is dropped, beginning again never converges (#318)
+        handshakeState = 1; // ice9: and the handshake waits for the answer to its own nonce (#318)
     }
 }
 
