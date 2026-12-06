@@ -52,6 +52,7 @@ Handshake::~Handshake() {
 }
 
 void Handshake::beginHandshake(bool reconnect) {
+    if (detached) return; // ice9: a task queued before a switch does not wake the old server's connection (#318)
     if (LOGS_ENABLED) DEBUG_D("account%u dc%u handshake: begin, type = %d", currentDatacenter->instanceNum, currentDatacenter->datacenterId, handshakeType);
     cleanupHandshake();
     if (refusedRetryTimer != nullptr) {

@@ -28,6 +28,7 @@ public:
     ~Handshake();
     void beginHandshake(bool reconnect);
     void cleanupHandshake();
+    bool detached = false; // ice9: an old server's handshake, kept alive after a switch and never begun again (#318)
     void processHandshakeResponse(TLObject *message, int64_t messageId);
     void processHandshakeResponse_resPQ(TLObject *message, int64_t messageId);
     void processHandshakeResponse_serverDHParams(TLObject *message, int64_t messageId);

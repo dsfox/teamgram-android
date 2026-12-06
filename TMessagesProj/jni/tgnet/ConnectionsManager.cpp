@@ -2107,6 +2107,7 @@ void ConnectionsManager::reseedFromAddress(bool restart) {
             entry.second->suspendConnections(true);
             for (auto &handshake : entry.second->handshakes) {
                 handshake->cleanupHandshake();
+                handshake->detached = true;
                 (void) handshake.release(); // ice9: left alive, a task already queued may still call it, and out of the list it changes nothing (#318)
             }
             entry.second->handshakes.clear();
