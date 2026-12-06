@@ -2105,7 +2105,11 @@ void ConnectionsManager::reseedFromAddress(bool restart) {
         for (auto &entry : datacenters) { // ice9: stop the old server's datacenters, or they reconnect to it and hand its keys to the new one (#318)
             if (LOGS_ENABLED) DEBUG_D("reseed: dc%u of the old server stops", entry.first);
             entry.second->suspendConnections(true);
-            entry.second->clearAuthKey(HandshakeTypeAll);
+            for (auto &handshake : entry.second->handshakes) {
+                handshake->cleanupHandshake();
+                (void) handshake.release(); // ice9: left alive, a task already queued may still call it, and out of the list it changes nothing (#318)
+            }
+            entry.second->handshakes.clear();
         }
         datacenters.clear();
         initDatacenters();

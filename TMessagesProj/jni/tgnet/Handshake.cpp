@@ -74,6 +74,7 @@ void Handshake::beginHandshake(bool reconnect) {
 
 void Handshake::cleanupHandshake() {
     handshakeState = 0;
+    if (refusedRetryTimer != nullptr) refusedRetryTimer->stop(); // ice9: a cleaned-up handshake is not retried (#318)
     if (handshakeRequest != nullptr) {
         delete handshakeRequest;
         handshakeRequest = nullptr;
