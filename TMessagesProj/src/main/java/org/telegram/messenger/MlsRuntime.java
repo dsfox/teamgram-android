@@ -3446,6 +3446,8 @@ public class MlsRuntime {
 
     private void applyCommits(TLRPCMls.TL_mls_commits commits, Utilities.Callback<Boolean> then) {
         List<Long> applied = new ArrayList<>();
+        // Applied now, as against applied before and handed over again.
+        boolean progressed = false;
         java.util.Set<Long> moved = new java.util.HashSet<>();
         // One at a time: the state is one blob and every
         // operation rewrites all of it (#112).
@@ -3477,6 +3479,7 @@ public class MlsRuntime {
                         boolean somebodyElses = group.applyCommit(identity, commit.commit);
                         MlsKeyPackages.getInstance(currentAccount).save(identity);
                         applied.add(commit.id);
+                        progressed = true;
                         if (somebodyElses) {
                             moved.add(peerOf(commit.group_id));
                             FileLog.d("mls: " + shortId(commit.group_id) + " moved to epoch "
@@ -3518,7 +3521,9 @@ public class MlsRuntime {
             // Left with the server, which hands them over again: applied twice
             // is harmless, and confirmed but not saved is an epoch lost (#361).
             FileLog.e("mls: " + applied.size() + " commit(s) not confirmed: the state did not reach the disk");
-            answer(then, true);
+            // Only what moved now is news: the ones handed over again would
+            // read as progress every time, for as long as the disk refuses.
+            answer(then, progressed);
             return;
         }
         TLRPCMls.TL_mls_confirmCommits confirm = new TLRPCMls.TL_mls_confirmCommits();

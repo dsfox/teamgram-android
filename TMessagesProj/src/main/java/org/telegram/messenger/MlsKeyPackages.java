@@ -210,11 +210,16 @@ public class MlsKeyPackages {
      * answers yes on Android 7 and older without looking whether the write
      * before it succeeded.
      */
-    public synchronized boolean onDisk() {
-        return storage().edit()
-                .putLong("confirming", storage().getLong("confirming", 0) + 1)
-                .commit();
+    public boolean onDisk() {
+        // A lock of its own: publish() takes this object's on the UI thread.
+        synchronized (disk) {
+            return storage().edit()
+                    .putLong("confirming", storage().getLong("confirming", 0) + 1)
+                    .commit();
+        }
     }
+
+    private final Object disk = new Object();
 
     /**
      * Leaves a supply of key packages with the server. Called at start and
