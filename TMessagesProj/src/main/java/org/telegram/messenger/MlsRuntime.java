@@ -3514,6 +3514,13 @@ public class MlsRuntime {
             answer(then, false);
             return;
         }
+        if (!MlsKeyPackages.getInstance(currentAccount).onDisk()) {
+            // Left with the server, which hands them over again: applied twice
+            // is harmless, and confirmed but not saved is an epoch lost (#361).
+            FileLog.e("mls: " + applied.size() + " commit(s) not confirmed: the state did not reach the disk");
+            answer(then, true);
+            return;
+        }
         TLRPCMls.TL_mls_confirmCommits confirm = new TLRPCMls.TL_mls_confirmCommits();
         confirm.ids.addAll(applied);
         ConnectionsManager.getInstance(currentAccount).sendRequest(confirm, (response, error) -> {
@@ -3683,6 +3690,15 @@ public class MlsRuntime {
                 answer(then, false);
                 return;
             }
+        }
+
+        if ((!spent.isEmpty() || !joined.isEmpty()) && !MlsKeyPackages.getInstance(currentAccount).onDisk()) {
+            // The spent ones wait too: an invitation joined a round ago and not
+            // saved yet reads as spent, and is the only way back in (#361).
+            FileLog.e("mls: " + (spent.size() + joined.size())
+                    + " welcome(s) not confirmed: the state did not reach the disk");
+            answer(then, !joined.isEmpty());
+            return;
         }
 
         if (!spent.isEmpty()) {
