@@ -48,6 +48,9 @@ final class MlsSend extends BaseController implements NotificationCenter.Notific
         final long peer;
         final Runnable again;
         boolean going;
+        /** Called while it was on the encrypting queue, so the call was not
+         *  heard: what comes back tries again rather than waiting for the next. */
+        boolean calledMeanwhile;
 
         Waiting(long peer, Runnable again) {
             this.peer = peer;
@@ -361,10 +364,15 @@ final class MlsSend extends BaseController implements NotificationCenter.Notific
             encrypting.postRunnable(() -> {
                 String carried = runtime.encrypt(peer, plain, entities, forwarded, null, inside);
                 AndroidUtilities.runOnUIThread(() -> {
-                    if (!deletedMeanwhile(messageId, held)) {
-                        sendEncrypted(peer, messageId, sending, randomId, plain, entities, forwarded, inside, send,
-                                carried);
+                    if (deletedMeanwhile(messageId, held)) {
+                        return;
                     }
+                    if (carried == null && held.calledMeanwhile) {
+                        held.again.run();
+                        return;
+                    }
+                    sendEncrypted(peer, messageId, sending, randomId, plain, entities, forwarded, inside, send,
+                            carried);
                 });
             });
         });
@@ -469,7 +477,12 @@ final class MlsSend extends BaseController implements NotificationCenter.Notific
     void conversationReady(long peer) {
         ArrayList<Integer> ready = new ArrayList<>();
         for (java.util.Map.Entry<Integer, Waiting> each : waiting.entrySet()) {
-            if (each.getValue().peer == peer && !each.getValue().going) {
+            if (each.getValue().peer != peer) {
+                continue;
+            }
+            if (each.getValue().going) {
+                each.getValue().calledMeanwhile = true;
+            } else {
                 ready.add(each.getKey());
             }
         }
@@ -1094,8 +1107,12 @@ final class MlsSend extends BaseController implements NotificationCenter.Notific
         }
         final String said = caption;
         final ArrayList<TLRPC.MessageEntity> marked = entities;
-        final Waiting held = message.obj == null ? null : encryptingNow(message.obj.getId(), message.peer,
-                () -> sendMedia(message, uploaded, key, iv, decryptedSize, path));
+        // A new message only: an edit carries the message's server id, which a
+        // delete in another chat can share, and an edit never waited here.
+        final Waiting held = message.obj == null || !(message.sendRequest instanceof TLRPC.TL_messages_sendMedia)
+                ? null
+                : encryptingNow(message.obj.getId(), message.peer,
+                        () -> sendMedia(message, uploaded, key, iv, decryptedSize, path));
         // Off the UI thread, as a message's text is (encrypting).
         encrypting.postRunnable(() -> {
             String carried = MlsRuntime.getInstance(currentAccount)
@@ -1103,6 +1120,10 @@ final class MlsSend extends BaseController implements NotificationCenter.Notific
             AndroidUtilities.runOnUIThread(() -> {
                 if (held != null) {
                     if (deletedMeanwhile(message.obj.getId(), held)) {
+                        return;
+                    }
+                    if (carried == null && held.calledMeanwhile) {
+                        held.again.run();
                         return;
                     }
                     waiting.remove(message.obj.getId());
