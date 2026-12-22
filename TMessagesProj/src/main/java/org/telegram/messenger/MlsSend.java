@@ -1120,6 +1120,9 @@ final class MlsSend extends BaseController implements NotificationCenter.Notific
             AndroidUtilities.runOnUIThread(() -> {
                 if (held != null) {
                     if (deletedMeanwhile(message.obj.getId(), held)) {
+                        // What was sent after it and waits for it goes now,
+                        // as it does when the file waits (waitWithFile).
+                        message.sendDelayedRequests();
                         return;
                     }
                     if (carried == null && held.calledMeanwhile) {
