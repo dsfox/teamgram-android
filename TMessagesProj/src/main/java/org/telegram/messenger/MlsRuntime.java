@@ -1088,10 +1088,12 @@ public class MlsRuntime {
         }
         if (groupId == null) {
             // Nothing yet. Started now; this message waits for it (#256).
-            ensureConversation(peerId);
+            // From the UI thread, as below: this may be MlsSend's queue.
+            AndroidUtilities.runOnUIThread(() -> ensureConversation(peerId));
             return null;
         }
 
+        String carried;
         // One at a time: the state is one blob and every
         // operation rewrites all of it (#112).
         synchronized (MlsKeyPackages.getInstance(currentAccount).stateLock()) {
@@ -1167,13 +1169,7 @@ public class MlsRuntime {
                     // late is the same as not saving: the app can be killed at any
                     // moment, and what is lost is the ability to read.
                     MlsKeyPackages.getInstance(currentAccount).save(identity);
-                    // And on the disk before it leaves: sent from a state that
-                    // never landed, the next start sends again at a generation
-                    // the other side has spent. Not sent, it waits (#371).
-                    if (!MlsKeyPackages.getInstance(currentAccount).onDisk()) {
-                        throw new MlsCore.MlsException("the state did not reach the disk, not sent");
-                    }
-                    return CIPHERTEXT_PREFIX + Base64.encodeToString(ciphertext, Base64.NO_WRAP);
+                    carried = CIPHERTEXT_PREFIX + Base64.encodeToString(ciphertext, Base64.NO_WRAP);
                 } finally {
                     group.close();
                 }
@@ -1182,6 +1178,15 @@ public class MlsRuntime {
                 return null;
             }
         }
+        // And on the disk before it leaves: sent from a state that never
+        // landed, the next start sends again at a generation the other side
+        // has spent. Not sent, it waits (#371). Asked outside the state's
+        // lock, which readers on the UI thread wait on.
+        if (!MlsKeyPackages.getInstance(currentAccount).onDisk()) {
+            FileLog.e("mls: cannot encrypt to " + peerId + ": the state did not reach the disk, not sent");
+            return null;
+        }
+        return carried;
     }
 
     /**
@@ -1414,13 +1419,14 @@ public class MlsRuntime {
     }
 
     private void begin(long peerId, List<byte[]> keyPackages, List<Long> members) {
+        byte[] groupId;
+        byte[] welcome = null;
         // One at a time: the state is one blob and every
         // operation rewrites all of it (#112).
         synchronized (MlsKeyPackages.getInstance(currentAccount).stateLock()) {
             try (MlsCore.Identity identity = MlsKeyPackages.getInstance(currentAccount).identity()) {
                 MlsCore.Group group = MlsCore.Group.create(identity);
                 try {
-                    byte[] welcome = null;
                     if (!keyPackages.isEmpty()) {
                         MlsCore.Invitation invitation = group.addMembers(identity, keyPackages);
                         // Taken here and not asked about, which is the one place that is
@@ -1430,22 +1436,12 @@ public class MlsRuntime {
                         group.acceptCommit(identity);
                         welcome = invitation.welcome;
                     }
-                    byte[] groupId = group.id();
+                    groupId = group.id();
 
                     // Saved before the welcome is sent. A welcome delivered for a
                     // conversation this device has forgotten is one the other side
                     // can join and nobody can talk in.
                     MlsKeyPackages.getInstance(currentAccount).save(identity);
-                    if (!MlsKeyPackages.getInstance(currentAccount).onDisk()) {
-                        // Neither claimed nor offered, so nobody waits on it:
-                        // let go of, and started again when a message asks (#371).
-                        letGoOf(groupId);
-                        throw new MlsCore.MlsException("the state did not reach the disk");
-                    }
-
-                    // And only now asked whether this chat is ours to start.
-                    // Outside this lock, because it is a round trip (#135).
-                    claimThenInvite(peerId, groupId, welcome, members);
                 } finally {
                     group.close();
                 }
@@ -1455,8 +1451,29 @@ public class MlsRuntime {
                 }
                 settle(peerId);
                 FileLog.e("mls: cannot start a conversation with " + peerId + ": " + e.getMessage());
+                return;
             }
         }
+
+        // And on the disk, asked outside the state's lock (#371).
+        if (!MlsKeyPackages.getInstance(currentAccount).onDisk()) {
+            // Neither claimed nor offered, so nobody waits on it.
+            letGoOf(groupId);
+            synchronized (this) {
+                starting.remove(peerId);
+                // Not built again for a while: each try claims a key package
+                // of every device of theirs, and a disk that refuses now
+                // will most likely refuse the next message too.
+                withoutDevices.put(peerId, System.currentTimeMillis());
+            }
+            settle(peerId);
+            FileLog.e("mls: cannot start a conversation with " + peerId + ": the state did not reach the disk");
+            return;
+        }
+
+        // And only now asked whether this chat is ours to start.
+        // Outside the lock, because it is a round trip (#135).
+        claimThenInvite(peerId, groupId, welcome, members);
     }
 
     /**
@@ -2057,18 +2074,6 @@ public class MlsRuntime {
                     // Either way the way back is the commit box, and the box can
                     // only help a device that still holds what it staged.
                     MlsKeyPackages.getInstance(currentAccount).save(identity);
-                    if (!MlsKeyPackages.getInstance(currentAccount).onDisk()) {
-                        // Not offered: taken, it would move the group on while
-                        // this device came back without it (#371). Dropped
-                        // here, so the next pass builds it again; not through
-                        // the catch below, which would retry at once and for
-                        // as long as the disk refuses.
-                        group.abandonCommit(identity);
-                        MlsKeyPackages.getInstance(currentAccount).save(identity);
-                        FileLog.e("mls: " + change.describe() + " not offered: the state did not reach the disk");
-                        doneChanging(peerId);
-                        return;
-                    }
                 } finally {
                     group.close();
                 }
@@ -2081,6 +2086,17 @@ public class MlsRuntime {
                 collectCommits(retry);
                 return;
             }
+        }
+        // And on the disk, asked outside the state's lock (#371).
+        if (!MlsKeyPackages.getInstance(currentAccount).onDisk()) {
+            // Not offered: taken, it would move the group on while this device
+            // came back without it. Dropped, so the next pass builds it again;
+            // not through collectCommits, which would retry at once and for as
+            // long as the disk refuses.
+            abandonStaged(groupId);
+            FileLog.e("mls: " + change.describe() + " not offered: the state did not reach the disk");
+            doneChanging(peerId);
+            return;
         }
 
         final long staked = epoch;
@@ -2113,6 +2129,25 @@ public class MlsRuntime {
             Utilities.globalQueue.postRunnable(
                     () -> settleChange(change, groupId, staked, result, retry));
         });
+    }
+
+    private void abandonStaged(byte[] groupId) {
+        synchronized (MlsKeyPackages.getInstance(currentAccount).stateLock()) {
+            try (MlsCore.Identity identity = MlsKeyPackages.getInstance(currentAccount).identity()) {
+                MlsCore.Group group = MlsCore.Group.load(identity, groupId);
+                if (group == null) {
+                    return;
+                }
+                try {
+                    group.abandonCommit(identity);
+                    MlsKeyPackages.getInstance(currentAccount).save(identity);
+                } finally {
+                    group.close();
+                }
+            } catch (MlsCore.MlsException e) {
+                FileLog.e("mls: a change to " + shortId(groupId) + " could not be dropped: " + e.getMessage());
+            }
+        }
     }
 
     private void settleChange(Change change, byte[] groupId, long staked,

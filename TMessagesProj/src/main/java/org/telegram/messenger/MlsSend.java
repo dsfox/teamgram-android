@@ -55,6 +55,26 @@ final class MlsSend extends BaseController implements NotificationCenter.Notific
         }
     }
 
+    /**
+     * Marks a message as on the encrypting queue. The app's own resend leaves
+     * it alone while it is here (isWaiting), and a delete meanwhile takes it
+     * out, which is how what comes back knows not to send it.
+     */
+    private Waiting encryptingNow(int messageId, long peer, Runnable again) {
+        Waiting held = new Waiting(peer, again);
+        held.going = true;
+        waiting.put(messageId, held);
+        return held;
+    }
+
+    private boolean deletedMeanwhile(int messageId, Waiting held) {
+        if (waiting.get(messageId) == held) {
+            return false;
+        }
+        FileLog.d("mls: message " + messageId + " was deleted while it was encrypted, so it is not sent");
+        return true;
+    }
+
     static MlsSend getInstance(int num) {
         MlsSend local = Instance[num];
         if (local == null) {
@@ -335,11 +355,19 @@ final class MlsSend extends BaseController implements NotificationCenter.Notific
                          ArrayList<TLRPC.MessageEntity> entities, MlsRuntime.Forwarded forwarded, TLObject inside,
                          Runnable send) {
         MlsRuntime runtime = MlsRuntime.getInstance(currentAccount);
-        runtime.ensureConversation(peer, () -> encrypting.postRunnable(() -> {
-            String carried = runtime.encrypt(peer, plain, entities, forwarded, null, inside);
-            AndroidUtilities.runOnUIThread(() -> sendEncrypted(peer, messageId, sending, randomId, plain, entities,
-                    forwarded, inside, send, carried));
-        }));
+        runtime.ensureConversation(peer, () -> {
+            Waiting held = encryptingNow(messageId, peer,
+                    () -> encryptThenSend(peer, messageId, sending, randomId, plain, entities, forwarded, inside, send));
+            encrypting.postRunnable(() -> {
+                String carried = runtime.encrypt(peer, plain, entities, forwarded, null, inside);
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (!deletedMeanwhile(messageId, held)) {
+                        sendEncrypted(peer, messageId, sending, randomId, plain, entities, forwarded, inside, send,
+                                carried);
+                    }
+                });
+            });
+        });
     }
 
     private void sendEncrypted(long peer, int messageId, TLRPC.TL_messages_sendMessage sending, long randomId,
@@ -617,6 +645,9 @@ final class MlsSend extends BaseController implements NotificationCenter.Notific
         if (!MlsRuntime.getInstance(currentAccount).encrypts(peer)) {
             return true;
         }
+        // Here and not on the encrypting queue: an edit is asked about where
+        // every request ends (mayGo), which answers at once. So an edit waits
+        // for the disk on the caller's thread (#371); edits are rare enough.
         String carried = MlsRuntime.getInstance(currentAccount).encrypt(peer, edit.message, edit.entities, null);
         if (carried == null) {
             FileLog.e("mls: an edit of message " + message.getId() + " in " + peer
@@ -1063,12 +1094,22 @@ final class MlsSend extends BaseController implements NotificationCenter.Notific
         }
         final String said = caption;
         final ArrayList<TLRPC.MessageEntity> marked = entities;
+        final Waiting held = message.obj == null ? null : encryptingNow(message.obj.getId(), message.peer,
+                () -> sendMedia(message, uploaded, key, iv, decryptedSize, path));
         // Off the UI thread, as a message's text is (encrypting).
         encrypting.postRunnable(() -> {
             String carried = MlsRuntime.getInstance(currentAccount)
                     .encrypt(message.peer, said, marked, message.mlsForwarded, descriptor);
-            AndroidUtilities.runOnUIThread(() -> sendMediaEncrypted(message, uploaded, key, iv, decryptedSize, path,
-                    file, descriptor, said, marked, carried));
+            AndroidUtilities.runOnUIThread(() -> {
+                if (held != null) {
+                    if (deletedMeanwhile(message.obj.getId(), held)) {
+                        return;
+                    }
+                    waiting.remove(message.obj.getId());
+                }
+                sendMediaEncrypted(message, uploaded, key, iv, decryptedSize, path, file, descriptor, said, marked,
+                        carried);
+            });
         });
     }
 
