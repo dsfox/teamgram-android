@@ -1167,6 +1167,12 @@ public class MlsRuntime {
                     // late is the same as not saving: the app can be killed at any
                     // moment, and what is lost is the ability to read.
                     MlsKeyPackages.getInstance(currentAccount).save(identity);
+                    // And on the disk before it leaves: sent from a state that
+                    // never landed, the next start sends again at a generation
+                    // the other side has spent. Not sent, it waits (#371).
+                    if (!MlsKeyPackages.getInstance(currentAccount).onDisk()) {
+                        throw new MlsCore.MlsException("the state did not reach the disk, not sent");
+                    }
                     return CIPHERTEXT_PREFIX + Base64.encodeToString(ciphertext, Base64.NO_WRAP);
                 } finally {
                     group.close();
@@ -1430,6 +1436,12 @@ public class MlsRuntime {
                     // conversation this device has forgotten is one the other side
                     // can join and nobody can talk in.
                     MlsKeyPackages.getInstance(currentAccount).save(identity);
+                    if (!MlsKeyPackages.getInstance(currentAccount).onDisk()) {
+                        // Neither claimed nor offered, so nobody waits on it:
+                        // let go of, and started again when a message asks (#371).
+                        letGoOf(groupId);
+                        throw new MlsCore.MlsException("the state did not reach the disk");
+                    }
 
                     // And only now asked whether this chat is ours to start.
                     // Outside this lock, because it is a round trip (#135).
@@ -2045,6 +2057,18 @@ public class MlsRuntime {
                     // Either way the way back is the commit box, and the box can
                     // only help a device that still holds what it staged.
                     MlsKeyPackages.getInstance(currentAccount).save(identity);
+                    if (!MlsKeyPackages.getInstance(currentAccount).onDisk()) {
+                        // Not offered: taken, it would move the group on while
+                        // this device came back without it (#371). Dropped
+                        // here, so the next pass builds it again; not through
+                        // the catch below, which would retry at once and for
+                        // as long as the disk refuses.
+                        group.abandonCommit(identity);
+                        MlsKeyPackages.getInstance(currentAccount).save(identity);
+                        FileLog.e("mls: " + change.describe() + " not offered: the state did not reach the disk");
+                        doneChanging(peerId);
+                        return;
+                    }
                 } finally {
                     group.close();
                 }

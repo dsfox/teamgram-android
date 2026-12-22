@@ -304,8 +304,13 @@ public class MlsKeyPackages {
                 // Saved before publishing, not after: a package published but
                 // not saved is one this device cannot answer for, and the
                 // conversation would fail to start with no explanation on
-                // either side.
+                // either side. And saved means on the disk: save() only puts it
+                // on the way there, and a process killed before it lands keeps
+                // the packages on the server and their keys nowhere (#371).
                 save(identity);
+                if (!onDisk()) {
+                    throw new MlsCore.MlsException("the state holding them did not reach the disk, none published");
+                }
 
                 ConnectionsManager.getInstance(currentAccount).sendRequest(request, (response, error) -> {
                     synchronized (MlsKeyPackages.this) {
