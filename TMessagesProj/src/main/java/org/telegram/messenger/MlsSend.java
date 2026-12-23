@@ -35,15 +35,47 @@ final class MlsSend extends BaseController implements NotificationCenter.Notific
      */
     private final HashMap<Integer, Waiting> waiting = new HashMap<>();
 
+    /**
+     * Where a message is encrypted: one at a time, in the order they were
+     * sent, and off the UI thread. Encrypting ends with the state written to
+     * the disk and waited for, because nothing may leave that was not saved
+     * (#371), and that wait has no place on the thread drawing the chat.
+     * What comes of it goes back to the UI thread, where the waiting list lives.
+     */
+    private final DispatchQueue encrypting = new DispatchQueue("mlsEncrypting");
+
     private static final class Waiting {
         final long peer;
         final Runnable again;
         boolean going;
+        /** Called while it was on the encrypting queue, so the call was not
+         *  heard: what comes back tries again rather than waiting for the next. */
+        boolean calledMeanwhile;
 
         Waiting(long peer, Runnable again) {
             this.peer = peer;
             this.again = again;
         }
+    }
+
+    /**
+     * Marks a message as on the encrypting queue. The app's own resend leaves
+     * it alone while it is here (isWaiting), and a delete meanwhile takes it
+     * out, which is how what comes back knows not to send it.
+     */
+    private Waiting encryptingNow(int messageId, long peer, Runnable again) {
+        Waiting held = new Waiting(peer, again);
+        held.going = true;
+        waiting.put(messageId, held);
+        return held;
+    }
+
+    private boolean deletedMeanwhile(int messageId, Waiting held) {
+        if (waiting.get(messageId) == held) {
+            return false;
+        }
+        FileLog.d("mls: message " + messageId + " was deleted while it was encrypted, so it is not sent");
+        return true;
     }
 
     static MlsSend getInstance(int num) {
@@ -327,29 +359,50 @@ final class MlsSend extends BaseController implements NotificationCenter.Notific
                          Runnable send) {
         MlsRuntime runtime = MlsRuntime.getInstance(currentAccount);
         runtime.ensureConversation(peer, () -> {
-            String carried = runtime.encrypt(peer, plain, entities, forwarded, null, inside);
-            if (carried == null && runtime.encrypts(peer)) {
-                waiting.put(messageId, new Waiting(peer,
-                        () -> encryptThenSend(peer, messageId, sending, randomId, plain, entities, forwarded, inside,
-                                send)));
-                FileLog.d("mls: message " + messageId + " to " + peer + " waits until it can be encrypted");
-                return;
-            }
-            waiting.remove(messageId);
-            if (carried != null) {
-                // Remembered under the same random id the server will echo
-                // back, so its copy does not replace what was written with
-                // base64.
-                runtime.wrote(randomId, plain, null, inside);
-                sending.message = carried;
-                // The formatting travels inside the ciphertext, so it must not
-                // travel beside it as well.
-                sending.entities = null;
-                sending.flags &= ~8;
-                dropTheQuote(sending.reply_to);
-            }
-            send.run();
+            Waiting held = encryptingNow(messageId, peer,
+                    () -> encryptThenSend(peer, messageId, sending, randomId, plain, entities, forwarded, inside, send));
+            encrypting.postRunnable(() -> {
+                String carried = runtime.encrypt(peer, plain, entities, forwarded, null, inside);
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (deletedMeanwhile(messageId, held)) {
+                        return;
+                    }
+                    if (carried == null && held.calledMeanwhile) {
+                        held.again.run();
+                        return;
+                    }
+                    sendEncrypted(peer, messageId, sending, randomId, plain, entities, forwarded, inside, send,
+                            carried);
+                });
+            });
         });
+    }
+
+    private void sendEncrypted(long peer, int messageId, TLRPC.TL_messages_sendMessage sending, long randomId,
+                               String plain, ArrayList<TLRPC.MessageEntity> entities,
+                               MlsRuntime.Forwarded forwarded, TLObject inside, Runnable send, String carried) {
+        MlsRuntime runtime = MlsRuntime.getInstance(currentAccount);
+        if (carried == null && runtime.encrypts(peer)) {
+            waiting.put(messageId, new Waiting(peer,
+                    () -> encryptThenSend(peer, messageId, sending, randomId, plain, entities, forwarded, inside,
+                            send)));
+            FileLog.d("mls: message " + messageId + " to " + peer + " waits until it can be encrypted");
+            return;
+        }
+        waiting.remove(messageId);
+        if (carried != null) {
+            // Remembered under the same random id the server will echo
+            // back, so its copy does not replace what was written with
+            // base64.
+            runtime.wrote(randomId, plain, null, inside);
+            sending.message = carried;
+            // The formatting travels inside the ciphertext, so it must not
+            // travel beside it as well.
+            sending.entities = null;
+            sending.flags &= ~8;
+            dropTheQuote(sending.reply_to);
+        }
+        send.run();
     }
 
     /**
@@ -424,7 +477,12 @@ final class MlsSend extends BaseController implements NotificationCenter.Notific
     void conversationReady(long peer) {
         ArrayList<Integer> ready = new ArrayList<>();
         for (java.util.Map.Entry<Integer, Waiting> each : waiting.entrySet()) {
-            if (each.getValue().peer == peer && !each.getValue().going) {
+            if (each.getValue().peer != peer) {
+                continue;
+            }
+            if (each.getValue().going) {
+                each.getValue().calledMeanwhile = true;
+            } else {
                 ready.add(each.getKey());
             }
         }
@@ -600,6 +658,9 @@ final class MlsSend extends BaseController implements NotificationCenter.Notific
         if (!MlsRuntime.getInstance(currentAccount).encrypts(peer)) {
             return true;
         }
+        // Here and not on the encrypting queue: an edit is asked about where
+        // every request ends (mayGo), which answers at once. So an edit waits
+        // for the disk on the caller's thread (#371); edits are rare enough.
         String carried = MlsRuntime.getInstance(currentAccount).encrypt(peer, edit.message, edit.entities, null);
         if (carried == null) {
             FileLog.e("mls: an edit of message " + message.getId() + " in " + peer
@@ -1039,9 +1100,47 @@ final class MlsSend extends BaseController implements NotificationCenter.Notific
             return;
         }
 
-        String carried = file == null || descriptor == null ? null
-                : MlsRuntime.getInstance(currentAccount)
-                        .encrypt(message.peer, caption, entities, message.mlsForwarded, descriptor);
+        if (file == null || descriptor == null) {
+            sendMediaEncrypted(message, uploaded, key, iv, decryptedSize, path, file, descriptor,
+                    caption, entities, null);
+            return;
+        }
+        final String said = caption;
+        final ArrayList<TLRPC.MessageEntity> marked = entities;
+        // A new message only: an edit carries the message's server id, which a
+        // delete in another chat can share, and an edit never waited here.
+        final Waiting held = message.obj == null || !(message.sendRequest instanceof TLRPC.TL_messages_sendMedia)
+                ? null
+                : encryptingNow(message.obj.getId(), message.peer,
+                        () -> sendMedia(message, uploaded, key, iv, decryptedSize, path));
+        // Off the UI thread, as a message's text is (encrypting).
+        encrypting.postRunnable(() -> {
+            String carried = MlsRuntime.getInstance(currentAccount)
+                    .encrypt(message.peer, said, marked, message.mlsForwarded, descriptor);
+            AndroidUtilities.runOnUIThread(() -> {
+                if (held != null) {
+                    if (deletedMeanwhile(message.obj.getId(), held)) {
+                        // What was sent after it and waits for it goes now,
+                        // as it does when the file waits (waitWithFile).
+                        message.sendDelayedRequests();
+                        return;
+                    }
+                    if (carried == null && held.calledMeanwhile) {
+                        held.again.run();
+                        return;
+                    }
+                    waiting.remove(message.obj.getId());
+                }
+                sendMediaEncrypted(message, uploaded, key, iv, decryptedSize, path, file, descriptor, said, marked,
+                        carried);
+            });
+        });
+    }
+
+    private void sendMediaEncrypted(SendMessagesHelper.DelayedMessage message, TLRPC.InputEncryptedFile uploaded,
+                                    byte[] key, byte[] iv, long decryptedSize, String path, TLRPC.InputFile file,
+                                    TLRPCMls.TL_mls_media descriptor, String caption,
+                                    ArrayList<TLRPC.MessageEntity> entities, String carried) {
         if (carried == null) {
             if (file != null && descriptor != null && message.obj != null
                     && message.sendRequest instanceof TLRPC.TL_messages_sendMedia
