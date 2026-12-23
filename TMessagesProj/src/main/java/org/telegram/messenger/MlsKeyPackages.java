@@ -198,6 +198,30 @@ public class MlsKeyPackages {
     }
 
     /**
+     * Whether everything saved so far is on the disk, waiting until it is.
+     *
+     * save() leaves the write to happen later, which a message can live with
+     * and a confirmation cannot: the server drops what is confirmed, and an app
+     * killed before the write comes back without it and with nobody left to ask
+     * (#361). Asked before every confirmation, and outside the state's lock,
+     * since the disk may take its time.
+     *
+     * With a value that changes, because commit() with nothing new to write
+     * answers yes on Android 7 and older without looking whether the write
+     * before it succeeded.
+     */
+    public boolean onDisk() {
+        // A lock of its own: publish() takes this object's on the UI thread.
+        synchronized (disk) {
+            return storage().edit()
+                    .putLong("confirming", storage().getLong("confirming", 0) + 1)
+                    .commit();
+        }
+    }
+
+    private final Object disk = new Object();
+
+    /**
      * Leaves a supply of key packages with the server. Called at start and
      * whenever the server says the supply is low.
      */
