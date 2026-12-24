@@ -276,7 +276,9 @@ public class MlsKeyPackages {
      *  is no state yet - and nothing means "I cannot say", which the server
      *  answers by leaving the supply alone. */
     private byte[] ownName() {
-        synchronized (this) {
+        // The state's lock and not this object's: with no state yet, identity()
+        // makes one and saves it (#377).
+        synchronized (stateLock) {
             try (MlsCore.Identity identity = identity()) {
                 byte[] name = identity.name();
                 return name == null ? new byte[0] : name;
@@ -290,16 +292,24 @@ public class MlsKeyPackages {
      *  said the shelf is running low. */
     private void refill() {
         Utilities.globalQueue.postRunnable(() -> {
-            try (MlsCore.Identity identity = identity()) {
+            try {
                 TLRPCMls.TL_mls_publishKeyPackages request = new TLRPCMls.TL_mls_publishKeyPackages();
-                for (int i = 0; i < PACKAGES_PER_REFILL; i++) {
-                    request.key_packages.add(identity.keyPackage());
+                // From the reading to the saving, like every other change: a
+                // message sent or opened in between was undone by the write
+                // here, and its key spent again on the next one (#377).
+                synchronized (stateLock) {
+                    try (MlsCore.Identity identity = identity()) {
+                        for (int i = 0; i < PACKAGES_PER_REFILL; i++) {
+                            request.key_packages.add(identity.keyPackage());
+                        }
+                        // One handed out repeatedly once the others run out, so a
+                        // conversation can still start with a device that has been quiet.
+                        request.last_resort = identity.keyPackage();
+                        byte[] mine = identity.name();
+                        request.name = mine == null ? new byte[0] : mine;
+                        save(identity);
+                    }
                 }
-                // One handed out repeatedly once the others run out, so a
-                // conversation can still start with a device that has been quiet.
-                request.last_resort = identity.keyPackage();
-                byte[] mine = identity.name();
-                request.name = mine == null ? new byte[0] : mine;
 
                 // Saved before publishing, not after: a package published but
                 // not saved is one this device cannot answer for, and the
@@ -307,7 +317,6 @@ public class MlsKeyPackages {
                 // either side. And saved means on the disk: save() only puts it
                 // on the way there, and a process killed before it lands keeps
                 // the packages on the server and their keys nowhere (#371).
-                save(identity);
                 if (!onDisk()) {
                     throw new MlsCore.MlsException("the state holding them did not reach the disk, none published");
                 }
