@@ -31,6 +31,7 @@ Connection::Connection(Datacenter *datacenter, ConnectionType type, int8_t num) 
     reconnectTimer = new Timer(datacenter->instanceNum, [&] {
         reconnectTimer->stop();
         waitForReconnectTimer = false;
+        if (connectionType != ConnectionTypeGeneric && connectionType != ConnectionTypePush && !(connectionType == ConnectionTypeGenericMedia && currentDatacenter->isHandshaking(true))) return; // ice9: the rest are dialed by the request that needs them, or not at all (#324)
         connect();
     });
 }
