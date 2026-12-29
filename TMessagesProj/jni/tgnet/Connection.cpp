@@ -700,7 +700,7 @@ void Connection::onDisconnectedInternal(int32_t reason, int32_t error) {
                 failedConnectionCount = 0;
             }
         }
-        if (error == 0x68 || error == 0x71) {
+        if (error == 0x68 || error == 0x71 || (reason == 1 && !hasSomeDataSinceLastConnect && connectionType != ConnectionTypePush)) { // ice9: a dial that brought nothing waits before the next one (#324)
             if (connectionType != ConnectionTypeProxy) {
                 waitForReconnectTimer = true;
                 reconnectTimer->setTimeout(lastReconnectTimeout, false);
