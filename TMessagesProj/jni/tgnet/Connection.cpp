@@ -31,6 +31,7 @@ Connection::Connection(Datacenter *datacenter, ConnectionType type, int8_t num) 
     reconnectTimer = new Timer(datacenter->instanceNum, [&] {
         reconnectTimer->stop();
         waitForReconnectTimer = false;
+        if (connectionType != ConnectionTypeGeneric && connectionType != ConnectionTypePush && !(connectionType == ConnectionTypeGenericMedia && currentDatacenter->isHandshaking(true))) return; // ice9: the rest are dialed by the request that needs them, or not at all (#324)
         connect();
     });
 }
@@ -700,7 +701,7 @@ void Connection::onDisconnectedInternal(int32_t reason, int32_t error) {
                 failedConnectionCount = 0;
             }
         }
-        if (error == 0x68 || error == 0x71) {
+        if (error == 0x68 || error == 0x71 || (reason == 1 && !hasSomeDataSinceLastConnect && connectionType != ConnectionTypePush)) { // ice9: a dial that brought nothing waits before the next one (#324)
             if (connectionType != ConnectionTypeProxy) {
                 waitForReconnectTimer = true;
                 reconnectTimer->setTimeout(lastReconnectTimeout, false);
